@@ -19,6 +19,7 @@ C extension in the image.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from html import escape, unescape
@@ -107,6 +108,16 @@ POSITIVE = re.compile(
 
 _WS = re.compile(r"[ \t\r\f\v]+")
 _BLANK_LINES = re.compile(r"\n{3,}")
+
+
+# Below this many words the page heuristic probably found a byline or a
+# teaser, not the article, and the page's script payloads are worth a look.
+MIN_WORDS = 80
+
+# Script blocks that sites built with Nuxt or Next.js use to ship the article
+# to the browser. The visible page holds only the furniture until JavaScript
+# runs, so the reader never sees the text otherwise.
+PAYLOAD_SCRIPT_IDS = frozenset({"__NUXT_DATA__", "__NEXT_DATA__"})
 
 
 class ExtractionError(Exception):
@@ -472,20 +483,103 @@ def _title_for(body: Node, document_title: str | None) -> str | None:
     return max(parts, key=len).strip() if len(parts) > 1 else title
 
 
-def extract(html: bytes | str, base_url: str) -> Article:
-    """Parse ``html`` and return the readable part of it.
+# --------------------------------------------------------------------------- #
+# Script payloads
+# --------------------------------------------------------------------------- #
+class _PayloadScripts(HTMLParser):
+    """Collect the text of the script blocks that may carry the article.
 
-    ``base_url`` is the address the page was fetched from, and every relative
-    link and image is resolved against it. Without that a reader view shows
-    broken images on any site that uses relative paths, which is most of them.
+    The tree builder drops every script with its content, which is right for
+    the page and is also why a Nuxt site's article never reaches it.
     """
-    if isinstance(html, bytes):
-        html = html.decode("utf-8", errors="replace")
 
-    builder = _TreeBuilder()
-    builder.feed(html)
-    builder.close()
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.payloads: list[str] = []
+        self.json_ld: list[str] = []
+        self._target: list[str] | None = None
+        self._buffer: list[str] = []
 
+    def handle_starttag(self, tag: str, attrs) -> None:
+        if tag != "script":
+            return
+        found = {k.lower(): (v or "") for k, v in attrs}
+        if found.get("id") in PAYLOAD_SCRIPT_IDS:
+            self._target = self.payloads
+        elif found.get("type", "").lower() == "application/ld+json":
+            self._target = self.json_ld
+        else:
+            return
+        self._buffer = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "script" and self._target is not None:
+            self._target.append("".join(self._buffer))
+            self._target = None
+
+    def handle_data(self, data: str) -> None:
+        if self._target is not None:
+            self._buffer.append(data)
+
+
+def _strings(value) -> list[str]:
+    """Every string anywhere inside a parsed JSON value, in document order."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return [s for item in value for s in _strings(item)]
+    if isinstance(value, dict):
+        return [s for item in value.values() for s in _strings(item)]
+    return []
+
+
+def _article_bodies(value) -> list[str]:
+    """Every schema.org articleBody inside a JSON-LD value, @graph included."""
+    if isinstance(value, list):
+        return [b for item in value for b in _article_bodies(item)]
+    if not isinstance(value, dict):
+        return []
+    found = [value["articleBody"]] if isinstance(value.get("articleBody"), str) else []
+    return found + [b for item in value.values() for b in _article_bodies(item)]
+
+
+def _payload_html(html: str) -> str | None:
+    """Article HTML from the page's script payloads, or None.
+
+    A Nuxt or Next payload holds the article as one HTML string among hundreds
+    of others, so the longest string with a paragraph in it is the body. A
+    JSON-LD articleBody is plain text, and becomes one paragraph per line.
+    Each candidate is untrusted markup and goes through the same parse and
+    sanitiser as the page itself.
+    """
+    scanner = _PayloadScripts()
+    scanner.feed(html)
+    scanner.close()
+
+    candidates: list[str] = []
+    for raw in scanner.payloads:
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            continue
+        marked = [s for s in _strings(data) if "<p" in s]
+        if marked:
+            candidates.append(max(marked, key=len))
+    for raw in scanner.json_ld:
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            continue
+        for body in _article_bodies(data):
+            lines = [line.strip() for line in body.splitlines() if line.strip()]
+            candidates.append("".join(f"<p>{escape(line, quote=False)}</p>" for line in lines))
+    return max(candidates, key=len) if candidates else None
+
+
+# --------------------------------------------------------------------------- #
+# The whole job
+# --------------------------------------------------------------------------- #
+def _from_tree(builder: _TreeBuilder, base_url: str) -> Article:
     body, candidates = find_article(builder.root)
     body = _assemble(body, candidates)
     _strip_junk(body)
@@ -495,11 +589,66 @@ def extract(html: bytes | str, base_url: str) -> Article:
     if not text:
         raise ExtractionError("The page's article area held no text")
 
-    title = _title_for(body, builder.title)
-
     return Article(
-        title=title,
+        title=_title_for(body, builder.title),
         html=fragment,
         text=text,
         word_count=len(text.split()),
     )
+
+
+def _from_payload(html: str, base_url: str, document_title: str | None) -> Article | None:
+    markup = _payload_html(html)
+    if not markup:
+        return None
+    builder = _TreeBuilder()
+    builder.feed(markup)
+    builder.close()
+    _strip_junk(builder.root)
+    text = _plain_text(builder.root)
+    if not text:
+        return None
+    return Article(
+        title=_title_for(builder.root, document_title),
+        html=sanitize(builder.root, base_url),
+        text=text,
+        word_count=len(text.split()),
+    )
+
+
+def extract(html: bytes | str, base_url: str) -> Article:
+    """Parse ``html`` and return the readable part of it.
+
+    ``base_url`` is the address the page was fetched from, and every relative
+    link and image is resolved against it. Without that a reader view shows
+    broken images on any site that uses relative paths, which is most of them.
+
+    When the page itself yields fewer than MIN_WORDS words, the script payloads
+    are tried as well and the longer result wins. Gothamist's visible page is a
+    byline and a dateline, while the full article sits in ``__NUXT_DATA__``.
+    """
+    if isinstance(html, bytes):
+        html = html.decode("utf-8", errors="replace")
+
+    builder = _TreeBuilder()
+    builder.feed(html)
+    builder.close()
+
+    primary: Article | None = None
+    failure: ExtractionError | None = None
+    try:
+        primary = _from_tree(builder, base_url)
+    except ExtractionError as exc:
+        failure = exc
+
+    if primary is None or primary.word_count < MIN_WORDS:
+        fallback = _from_payload(html, base_url, builder.title)
+        if fallback is not None and (primary is None or fallback.word_count > primary.word_count):
+            # The page's own headline is still the better title when it found one.
+            if primary is not None and primary.title:
+                fallback.title = primary.title
+            return fallback
+
+    if failure is not None:
+        raise failure
+    return primary
