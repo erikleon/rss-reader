@@ -213,3 +213,122 @@ def test_malformed_html_does_not_raise():
     html = page(f'<div id="content"><p>Unclosed paragraph, long enough, with commas'
                 f"{PROSE}</span></b></div>")
     assert extract.extract(html, BASE).text
+
+
+# --------------------------------------------------------------------------- #
+# Script payloads
+# --------------------------------------------------------------------------- #
+# The shape Gothamist serves: the visible page is a dateline, and the article is
+# one HTML string in a Nuxt payload, next to shorter strings that also hold <p>.
+BYLINE = "<div><p>Published Dec 19, 2026 at 12:36 p.m. ET</p></div>"
+LONG_BODY = "".join(
+    f"<p>Paragraph {n} of the story, with enough words and commas in it to read "
+    "like real reporting rather than a teaser.</p>"
+    for n in range(1, 9)
+)
+
+
+def _script_json(value) -> str:
+    """JSON as a page embeds it in a script block. Real pages escape "</" as
+    "<\\/" so a string holding "</script>" cannot close the block early."""
+    import json
+
+    return json.dumps(value).replace("</", "<\\/")
+
+
+def nuxt(*strings, script_id="__NUXT_DATA__") -> str:
+    return f'<script type="application/json" id="{script_id}">{_script_json(list(strings))}</script>'
+
+
+def json_ld(value) -> str:
+    return f'<script type="application/ld+json">{_script_json(value)}</script>'
+
+
+def test_a_byline_only_page_takes_the_article_from_the_nuxt_payload():
+    html = page(
+        "<h1>Penn Station overhaul</h1>" + BYLINE,
+        head="<title>Penn Station overhaul - Gothamist</title>"
+        + nuxt("<p>Gothamist is a website about New York City news.</p>", LONG_BODY, 42),
+    )
+    article = extract.extract(html, BASE)
+    assert article.word_count >= extract.MIN_WORDS
+    assert "Paragraph 8 of the story" in article.text
+    assert "website about New York City" not in article.text
+    assert article.title == "Penn Station overhaul"
+
+
+def test_a_next_payload_is_read_too():
+    html = page(BYLINE + nuxt({"props": {"page": {"body": LONG_BODY}}}, script_id="__NEXT_DATA__"))
+    assert "Paragraph 1 of the story" in extract.extract(html, BASE).text
+
+
+def test_a_json_ld_article_body_becomes_paragraphs():
+    body = "\n".join(f"Line {n} of the plain text body, long enough to count as a sentence." for n in range(12))
+    html = page(BYLINE + json_ld({"@graph": [{"@type": "NewsArticle", "articleBody": body}]}))
+    article = extract.extract(html, BASE)
+    assert "<p>Line 11 of the plain text body" in article.html
+    assert article.word_count > extract.MIN_WORDS
+
+
+def test_a_page_with_no_prose_uses_the_payload_instead_of_failing():
+    html = page("<div>menu</div>" + nuxt(LONG_BODY))
+    assert "Paragraph 3 of the story" in extract.extract(html, BASE).text
+
+
+def test_a_page_with_no_prose_and_no_payload_is_still_refused():
+    with pytest.raises(extract.ExtractionError):
+        extract.extract(page("<div>menu</div>"), BASE)
+
+
+def test_a_long_page_ignores_the_payload():
+    long_page = "".join(
+        f"<p>Visible paragraph {n}, long enough, with commas, to make the page itself an article.</p>"
+        for n in range(10)
+    )
+    html = page(f'<div id="content">{long_page}</div>' + nuxt(LONG_BODY + LONG_BODY))
+    article = extract.extract(html, BASE)
+    assert "Visible paragraph 9" in article.text
+    assert "Paragraph 1 of the story" not in article.text
+
+
+def test_a_payload_shorter_than_the_page_text_is_not_used():
+    html = page(f'<div id="content">{PROSE}</div>' + nuxt("<p>Tiny.</p>"))
+    assert "A paragraph with enough words" in extract.extract(html, BASE).text
+
+
+def test_malformed_payload_json_keeps_the_page_result():
+    html = page(f'<div id="content">{PROSE}</div>'
+                '<script id="__NUXT_DATA__">[not json</script>'
+                '<script type="application/ld+json">{oops</script>')
+    assert "A paragraph with enough words" in extract.extract(html, BASE).text
+
+
+def test_other_scripts_are_not_read_as_payloads():
+    import json
+
+    html = page(BYLINE + f"<script>var x = {json.dumps(LONG_BODY)};</script>")
+    assert "Paragraph 1 of the story" not in extract.extract(html, BASE).text
+
+
+@pytest.mark.parametrize(
+    "hostile",
+    [
+        '<script>alert(1)</script>',
+        '<iframe src="https://evil.example"></iframe>',
+        '<img src="x" onerror="alert(1)">',
+        '<a href="javascript:alert(1)">link</a>',
+    ],
+)
+def test_payload_markup_goes_through_the_sanitiser(hostile):
+    html = page(BYLINE + nuxt(LONG_BODY + hostile))
+    article = extract.extract(html, BASE)
+    assert "Paragraph 1 of the story" in article.text
+    for banned in ("<script", "<iframe", "onerror", "javascript:"):
+        assert banned not in article.html
+
+
+def test_json_ld_text_is_escaped_not_parsed():
+    body = "\n".join(["<script>alert(1)</script> is how the attack started, the report said."] * 15)
+    article = extract.extract(page(BYLINE + json_ld({"articleBody": body})), BASE)
+    assert "<script" not in article.html
+    assert "&lt;script&gt;" in article.html

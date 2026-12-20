@@ -1,6 +1,6 @@
 [project]
 name = "rss-reader"
-version = "0.3.0"
+version = "0.3.1"
 description = "A simple personal RSS reader with a web UI and CLI."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -9,7 +9,9 @@ license-files = ["LICENSE"]
 dependencies = [
     "fastapi>=0.110",
     "uvicorn[standard]>=0.27",
-    "sqlmodel>=0.0.16",
+    # shortcut: 0.0.45 rejects naive datetimes and every model stores naive UTC.
+    # Lift the cap after the columns move to aware datetimes with a migration.
+    "sqlmodel>=0.0.16,<0.0.45",
     "feedparser>=6.0",
     "httpx>=0.27",
     "typer>=0.12",
